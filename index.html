@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Gold Digger — Canvas Puzzle Action</title>
+<style>
+  :root{
+    --ink:#17202a;
+    --paper:#f5f0df;
+    --panel:#202d3b;
+    --accent:#ffd34d;
+    --cyan:#7fe7ff;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;
+    min-height:100vh;
+    display:grid;
+    place-items:center;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(127,231,255,.13), transparent 28%),
+      radial-gradient(circle at 80% 10%, rgba(255,211,77,.10), transparent 25%),
+      #111923;
+    color:var(--paper);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .wrap{
+    width:min(980px, 96vw);
+    margin:18px auto;
+    padding:18px;
+    border:1px solid rgba(255,255,255,.14);
+    border-radius:18px;
+    background:rgba(24,35,48,.88);
+    box-shadow:0 18px 60px rgba(0,0,0,.35);
+  }
+  header{display:flex;justify-content:space-between;gap:16px;align-items:end;margin:0 0 12px}
+  h1{font-size:clamp(20px,3vw,30px);margin:0;letter-spacing:.08em}
+  .tag{color:#a9c0cf;font-size:12px;line-height:1.55;text-align:right}
+  canvas{
+    display:block;
+    width:100%;
+    height:auto;
+    border-radius:12px;
+    image-rendering:pixelated;
+    image-rendering:crisp-edges;
+    background:#1c2935;
+    outline:1px solid rgba(255,255,255,.12);
+  }
+  .hud{
+    display:grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap:10px;
+    margin-top:12px;
+  }
+  .card{
+    border:1px solid rgba(255,255,255,.11);
+    border-radius:10px;
+    padding:10px 12px;
+    background:rgba(255,255,255,.04);
+    font-size:13px;
+  }
+  .card b{color:var(--accent)}
+  .help{margin-top:12px;color:#c8d6df;font-size:12px;line-height:1.8}
+  kbd{
+    border:1px solid rgba(255,255,255,.28);
+    border-bottom-width:3px;
+    border-radius:5px;
+    padding:1px 5px;
+    background:#33475b;
+    color:#fff;
+  }
+  .note{color:#93a9b8}
+  @media (max-width:620px){
+    header{align-items:start; flex-direction:column}
+    .tag{text-align:left}
+    .hud{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>GOLD DIGGER</h1>
+      <div class="note">Canvas puzzle action prototype — original homage-style mechanics</div>
+    </div>
+    <div class="tag">Collect every gold piece.<br>Then reach the glowing exit.</div>
+  </header>
+
+  <canvas id="game" width="900" height="600" aria-label="Gold Digger game"></canvas>
+
+  <section class="hud">
+    <div class="card">GOLD <b id="gold">0 / 0</b></div>
+    <div class="card">LIVES <b id="lives">3</b></div>
+    <div class="card">STATE <b id="state">READY</b></div>
+  </section>
+  <div class="help">
+    Move: <kbd>←</kbd><kbd>→</kbd> / <kbd>A</kbd><kbd>D</kbd>
+    &nbsp; Climb: <kbd>↑</kbd><kbd>↓</kbd> / <kbd>W</kbd><kbd>S</kbd>
+    &nbsp; Dig: <kbd>Z</kbd> left, <kbd>X</kbd> right
+    &nbsp; Restart: <kbd>R</kbd>
+    &nbsp; Start / retry: <kbd>Enter</kbd>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+
+  const TILE = 30;
+  const COLS = 30;
+  const ROWS = 20;
+
+  // # brick, . empty, H ladder, - rope, G gold, E exit
+  const stageTemplate = [
+    "..............................",
+    "......................G.......",
+    "..............H...............",
+    "......G.......H.......---.....",
+    "#####.########H#########.#####",
+    ".....H........H.........H.....",
+    "..G..H....G...H...G.....H.....",
+    "#####H########H#########H#####",
+    ".....H........H.........H.....",
+    ".....H.....---H---.......H..G..",
+    "#####H########H#########H#####",
+    ".....H........H.........H.....",
+    "..G..H..G.....H....G....H.....",
+    "#####H########H#########H#####",
+    ".....H........H.........H.....",
+    ".....H....G...H...G.....H.....",
+    "#####H########H#########H#####",
+    ".....H.................EH.....",
+    "..P..H.............M.....H....",
+    "##############################"
+  ];
+
+  const keys = new Set();
+  const pressed = new Set();
+
+  document.addEventListener("keydown", e => {
+    const key = e.key.toLowerCase();
+    if (["arrowleft","arrowright","arrowup","arrowdown"," ","z","x","r","enter","a","d","w","s"].includes(key)) {
+      e.preventDefault();
+    }
+    if (!keys.has(key)) pressed.add(key);
+    keys.add(key);
+  });
+  document.addEventListener("keyup", e => keys.delete(e.key.toLowerCase()));
+
+  const hud = {
+    gold: document.getElementById("gold"),
+    lives: document.getElementById("lives"),
+    state: document.getElementById("state")
+  };
+
+  let map, holes, player, enemies, totalGold, collected, lives, gameState, flashText, tick;
+
+  const inside = (x, y) => x >= 0 && x < COLS && y >= 0 && y < ROWS;
+  const tileAt = (x, y) => inside(x,y) ? map[y][x] : "#";
+  const setTile = (x, y, v) => { if (inside(x,y)) map[y][x] = v; };
+  const isSolid = (x,y) => tileAt(x,y) === "#";
+  const isLadder = (x,y) => tileAt(x,y) === "H";
+  const isRope = (x,y) => tileAt(x,y) === "-";
+  const isExit = (x,y) => tileAt(x,y) === "E";
+  const toTile = n => Math.floor(n / TILE);
+  const centerX = t => t*TILE + TILE/2;
+
+  function resetStage(fullReset=true) {
+    map = stageTemplate.map(row => row.split(""));
+    holes = new Map();
+    enemies = [];
+    collected = 0;
+    totalGold = 0;
+    player = null;
+    tick = 0;
+
+    for (let y=0; y<ROWS; y++) {
+      for (let x=0; x<COLS; x++) {
+        const t = map[y][x];
+        if (t === "P") {
+          player = createActor(x,y,"player");
+          setTile(x,y,".");
+        } else if (t === "M") {
+          enemies.push(createActor(x,y,"enemy"));
+          setTile(x,y,".");
+        } else if (t === "G") {
+          totalGold++;
+        }
+      }
+    }
+    if (fullReset) lives = 3;
+    gameState = "ready";
+    flashText = "ENTERで開始";
+    updateHud();
+  }
+
+  function createActor(x,y,type) {
+    return {
+      type,
+      x: x*TILE + 5,
+      y: y*TILE + 3,
+      w: TILE - 10,
+      h: TILE - 6,
+      vx: 0,
+      vy: 0,
+      dir: type === "enemy" ? -1 : 1,
+      trapped: 0,
+      respawnTimer: 0
+    };
+  }
+
+  function actorTile(a) {
+    return { x: toTile(a.x + a.w/2), y: toTile(a.y + a.h/2) };
+  }
+
+  function standingOnSolid(a) {
+    const footY = toTile(a.y + a.h + 1);
+    const left = toTile(a.x + 3);
+    const right = toTile(a.x + a.w - 3);
+    return isSolid(left, footY) || isSolid(right, footY);
+  }
+
+  function onLadder(a) {
+    const {x,y} = actorTile(a);
+    return isLadder(x,y) || isLadder(x, y+1);
+  }
+
+  function underRope(a) {
+    const {x,y} = actorTile(a);
+    return isRope(x,y) || isRope(x,y-1);
+  }
+
+  function moveX(a, amount) {
+    if (!amount) return;
+    a.x += amount;
+    const top = toTile(a.y + 3);
+    const bottom = toTile(a.y + a.h - 3);
+    if (amount > 0) {
+      const right = toTile(a.x + a.w);
+      if (isSolid(right, top) || isSolid(right, bottom)) {
+        a.x = right*TILE - a.w - 0.01;
+      }
+    } else {
+      const left = toTile(a.x);
+      if (isSolid(left, top) || isSolid(left, bottom)) {
+        a.x = (left+1)*TILE + 0.01;
+      }
+    }
+  }
+
+  function moveY(a, amount) {
+    if (!amount) return;
+    a.y += amount;
+    const left = toTile(a.x + 3);
+    const right = toTile(a.x + a.w - 3);
+    if (amount > 0) {
+      const bottom = toTile(a.y + a.h);
+      if (isSolid(left,bottom) || isSolid(right,bottom)) {
+        a.y = bottom*TILE - a.h - 0.01;
+        a.vy = 0;
+      }
+    } else {
+      const top = toTile(a.y);
+      if (isSolid(left,top) || isSolid(right,top)) {
+        a.y = (top+1)*TILE + 0.01;
+      }
+    }
+  }
+
+  function tryDig(direction) {
+    if (gameState !== "playing") return;
+    const p = actorTile(player);
+    const tx = p.x + direction;
+    const ty = p.y + 1;
+    const side = tileAt(p.x + direction, p.y);
+
+    // Must stand beside an empty cell and dig the floor one row below it.
+    if (side === "." && isSolid(tx,ty)) {
+      const id = `${tx},${ty}`;
+      setTile(tx,ty,".");
+      holes.set(id, {x:tx,y:ty,timer:300});
+      flashText = direction < 0 ? "左を掘った" : "右を掘った";
+    }
+  }
+
+  function updatePlayer() {
+    const horizontal = (keys.has("arrowleft") || keys.has("a") ? -1 : 0) + (keys.has("arrowright") || keys.has("d") ? 1 : 0);
+    const vertical = (keys.has("arrowup") || keys.has("w") ? -1 : 0) + (keys.has("arrowdown") || keys.has("s") ? 1 : 0);
+    const climb = onLadder(player);
+    const rope = underRope(player);
+
+    if (pressed.has("z")) tryDig(-1);
+    if (pressed.has("x")) tryDig(1);
+
+    player.vx = horizontal * 3.2;
+    if (horizontal) player.dir = Math.sign(horizontal);
+
+    if (climb && vertical) {
+      player.vy = vertical * 3.0;
+      player.x += (centerX(actorTile(player).x) - (player.x + player.w/2)) * 0.22;
+    } else if (rope) {
+      player.vy = Math.max(player.vy, 0);
+    } else {
+      player.vy += 0.48;
+      player.vy = Math.min(player.vy, 7.5);
+    }
+
+    moveX(player, player.vx);
+    moveY(player, player.vy);
+
+    const p = actorTile(player);
+    if (tileAt(p.x,p.y) === "G") {
+      setTile(p.x,p.y,".");
+      collected++;
+      flashText = "GOLD GET!";
+      if (collected === totalGold) flashText = "出口が開いた！";
+    }
+
+    if (isExit(p.x,p.y) && collected === totalGold) {
+      gameState = "won";
+      flashText = "CLEAR! ENTERで再挑戦";
+    }
+
+    if (player.y > canvas.height + 60) loseLife();
+  }
+
+  function updateEnemy(enemy) {
+    if (enemy.respawnTimer > 0) {
+      enemy.respawnTimer--;
+      return;
+    }
+    if (enemy.trapped > 0) {
+      enemy.trapped--;
+      return;
+    }
+
+    const e = actorTile(enemy);
+    const p = actorTile(player);
+    const climb = onLadder(enemy);
+    const rope = underRope(enemy);
+    const dx = p.x - e.x;
+
+    let targetX = Math.sign(dx);
+    if (Math.abs(dx) < 1) targetX = enemy.dir;
+
+    // A deliberately simple, readable enemy AI:
+    // climb when aligned and player is significantly above/below; otherwise pursue horizontally.
+    let vertical = 0;
+    if (climb && Math.abs((player.x + player.w/2) - (enemy.x + enemy.w/2)) < 14 && Math.abs(p.y-e.y) > 1) {
+      vertical = Math.sign(p.y - e.y);
+    }
+
+    enemy.vx = vertical ? 0 : targetX * 1.55;
+    if (enemy.vx) enemy.dir = Math.sign(enemy.vx);
+
+    if (climb && vertical) {
+      enemy.vy = vertical * 1.9;
+      enemy.x += (centerX(e.x) - (enemy.x + enemy.w/2)) * 0.16;
+    } else if (rope) {
+      enemy.vy = Math.max(enemy.vy, 0);
+    } else {
+      enemy.vy += 0.44;
+      enemy.vy = Math.min(enemy.vy, 6.5);
+    }
+
+    moveX(enemy, enemy.vx);
+    moveY(enemy, enemy.vy);
+
+    const et = actorTile(enemy);
+    const below = `${et.x},${et.y+1}`;
+    const hole = holes.get(below);
+    if (hole && enemy.y + enemy.h >= (et.y+1)*TILE - 3) {
+      enemy.trapped = 105;
+      enemy.vx = 0;
+      enemy.vy = 0;
+    }
+
+    if (enemy.y > canvas.height + 60) {
+      enemy.respawnTimer = 120;
+      enemy.x = 25*TILE + 5;
+      enemy.y = 18*TILE + 3;
+      enemy.vx = enemy.vy = 0;
+    }
+
+    // touch player
+    if (enemy.respawnTimer === 0 && enemy.trapped === 0 &&
+        player.x < enemy.x+enemy.w && player.x+player.w > enemy.x &&
+        player.y < enemy.y+enemy.h && player.y+player.h > enemy.y) {
+      loseLife();
+    }
+  }
+
+  function updateHoles() {
+    for (const [id,hole] of holes) {
+      hole.timer--;
+      if (hole.timer <= 0) {
+        // Wait if the player occupies the hole; enemy is allowed to be buried.
+        const p = actorTile(player);
+        if (p.x === hole.x && (p.y === hole.y || p.y === hole.y-1)) {
+          hole.timer = 15;
+          continue;
+        }
+        setTile(hole.x,hole.y,"#");
+        holes.delete(id);
+        for (const enemy of enemies) {
+          const e = actorTile(enemy);
+          if (e.x === hole.x && (e.y === hole.y || e.y === hole.y-1)) {
+            enemy.respawnTimer = 105;
+            enemy.x = 25*TILE + 5;
+            enemy.y = 18*TILE + 3;
+            enemy.vx = enemy.vy = 0;
+          }
+        }
+      }
+    }
+  }
+
+  function loseLife() {
+    if (gameState !== "playing") return;
+    lives--;
+    if (lives <= 0) {
+      gameState = "lost";
+      flashText = "GAME OVER — ENTERで再挑戦";
+    } else {
+      flashText = "つかまった！";
+      const savedCollected = collected;
+      const savedGold = map.map(r => r.slice());
+      const savedTotal = totalGold;
+      // reset actors but preserve gold state and holes cleared
+      holes.clear();
+      const newEnemies = [];
+      for (let y=0; y<ROWS; y++) {
+        for (let x=0; x<COLS; x++) {
+          if (stageTemplate[y][x] === "P") player = createActor(x,y,"player");
+          if (stageTemplate[y][x] === "M") newEnemies.push(createActor(x,y,"enemy"));
+        }
+      }
+      enemies = newEnemies;
+      map = savedGold;
+      collected = savedCollected;
+      totalGold = savedTotal;
+    }
+    updateHud();
+  }
+
+  function updateHud() {
+    hud.gold.textContent = `${collected} / ${totalGold}`;
+    hud.lives.textContent = lives;
+    hud.state.textContent =
+      gameState === "ready" ? "READY" :
+      gameState === "playing" ? "PLAYING" :
+      gameState === "won" ? "CLEAR" : "GAME OVER";
+  }
+
+  function drawTile(x,y,t) {
+    const px=x*TILE, py=y*TILE;
+    if (t === "#") {
+      ctx.fillStyle="#8b4d3a";
+      ctx.fillRect(px,py,TILE,TILE);
+      ctx.fillStyle="#b86a4e";
+      ctx.fillRect(px+2,py+2,TILE-4,5);
+      ctx.fillStyle="#5c2e2a";
+      ctx.fillRect(px+2,py+TILE-5,TILE-4,3);
+      ctx.strokeStyle="rgba(35,18,20,.65)";
+      ctx.lineWidth=1;
+      ctx.beginPath();
+      ctx.moveTo(px,py+15);ctx.lineTo(px+TILE,py+15);
+      ctx.moveTo(px+10,py);ctx.lineTo(px+10,py+15);
+      ctx.moveTo(px+21,py+15);ctx.lineTo(px+21,py+TILE);
+      ctx.stroke();
+    } else if (t === "H") {
+      ctx.strokeStyle="#d4bd84";
+      ctx.lineWidth=4;
+      ctx.beginPath();
+      ctx.moveTo(px+7,py);ctx.lineTo(px+7,py+TILE);
+      ctx.moveTo(px+23,py);ctx.lineTo(px+23,py+TILE);
+      ctx.stroke();
+      ctx.lineWidth=3;
+      for(let k=7;k<TILE;k+=9) {
+        ctx.beginPath();ctx.moveTo(px+7,py+k);ctx.lineTo(px+23,py+k);ctx.stroke();
+      }
+    } else if (t === "-") {
+      ctx.strokeStyle="#decb8c";
+      ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(px,py+14);ctx.lineTo(px+TILE,py+14);ctx.stroke();
+      ctx.fillStyle="rgba(220,203,140,.35)";
+      for(let k=4;k<TILE;k+=8)ctx.fillRect(px+k,py+12,2,5);
+    } else if (t === "G") {
+      ctx.fillStyle="#ffd34d";
+      ctx.beginPath();
+      ctx.moveTo(px+15,py+5);ctx.lineTo(px+24,py+15);ctx.lineTo(px+15,py+25);ctx.lineTo(px+6,py+15);ctx.closePath();ctx.fill();
+      ctx.fillStyle="#fff1a8";
+      ctx.fillRect(px+12,py+9,6,6);
+    } else if (t === "E") {
+      const unlocked = collected === totalGold;
+      ctx.fillStyle = unlocked ? "#7fe7ff" : "#4c6672";
+      ctx.fillRect(px+6,py+3,18,27);
+      ctx.fillStyle = "#142633";
+      ctx.fillRect(px+10,py+7,10,19);
+      if (unlocked) {
+        ctx.fillStyle="#d9ffff";
+        ctx.fillRect(px+13,py+15,3,3);
+      }
+    }
+  }
+
+  function drawActor(a) {
+    const px=Math.round(a.x), py=Math.round(a.y);
+    if (a.type === "player") {
+      ctx.fillStyle="#79d6ff";
+      ctx.fillRect(px+5,py+1,a.w-10,8);
+      ctx.fillStyle="#f5c39b";
+      ctx.fillRect(px+6,py+8,a.w-12,9);
+      ctx.fillStyle="#3566b1";
+      ctx.fillRect(px+4,py+17,a.w-8,8);
+      ctx.fillStyle="#18253c";
+      ctx.fillRect(px+5,py+25,6,3);
+      ctx.fillRect(px+a.w-11,py+25,6,3);
+      ctx.fillStyle="#17202a";
+      const eyeX = a.dir >= 0 ? px+a.w-10 : px+7;
+      ctx.fillRect(eyeX,py+11,3,3);
+    } else {
+      if (a.respawnTimer > 0) return;
+      ctx.globalAlpha = a.trapped ? .7 : 1;
+      ctx.fillStyle= a.trapped ? "#9f7891" : "#ec7272";
+      ctx.fillRect(px+5,py+2,a.w-10,8);
+      ctx.fillStyle="#e8c2a4";
+      ctx.fillRect(px+6,py+9,a.w-12,8);
+      ctx.fillStyle="#8d3d4e";
+      ctx.fillRect(px+4,py+17,a.w-8,8);
+      ctx.fillStyle="#272033";
+      ctx.fillRect(px+5,py+25,6,3);
+      ctx.fillRect(px+a.w-11,py+25,6,3);
+      ctx.fillStyle="#2b1d29";
+      const eyeX = a.dir >= 0 ? px+a.w-10 : px+7;
+      ctx.fillRect(eyeX,py+11,3,3);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawBackdrop() {
+    ctx.fillStyle="#1d2a35";
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle="rgba(255,255,255,.025)";
+    for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+      if((x+y)%2===0)ctx.fillRect(x*TILE,y*TILE,TILE,TILE);
+    }
+    // distant cave motes
+    ctx.fillStyle="rgba(127,231,255,.13)";
+    for(let i=0;i<45;i++){
+      const x=(i*83 + tick*0.15)%canvas.width;
+      const y=(i*137 + 80)%canvas.height;
+      ctx.fillRect(x,y,2,2);
+    }
+  }
+
+  function drawOverlay() {
+    if (gameState === "playing" && tick % 220 > 120) {
+      ctx.fillStyle="rgba(0,0,0,.25)";
+      ctx.fillRect(12,12,280,26);
+      ctx.fillStyle="#e6f6ff";
+      ctx.font="13px ui-monospace, monospace";
+      ctx.fillText(flashText,22,30);
+      return;
+    }
+    if (gameState !== "playing") {
+      ctx.fillStyle="rgba(5,10,15,.55)";
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.textAlign="center";
+      ctx.fillStyle=gameState==="won" ? "#7fe7ff" : "#fff1a8";
+      ctx.font="bold 34px ui-monospace, monospace";
+      const title = gameState==="ready" ? "GOLD DIGGER" : gameState==="won" ? "STAGE CLEAR!" : "GAME OVER";
+      ctx.fillText(title,canvas.width/2,canvas.height/2-18);
+      ctx.fillStyle="#eff9ff";
+      ctx.font="16px ui-monospace, monospace";
+      const sub = gameState==="ready"
+        ? "金塊をすべて集め、出口へ。"
+        : "ENTERで最初から遊ぶ";
+      ctx.fillText(sub,canvas.width/2,canvas.height/2+18);
+      ctx.font="13px ui-monospace, monospace";
+      ctx.fillStyle="#bed0dd";
+      ctx.fillText("矢印 / WASD: 移動　Z / X: 穴掘り",canvas.width/2,canvas.height/2+48);
+      ctx.textAlign="left";
+    }
+  }
+
+  function render() {
+    drawBackdrop();
+    for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++) drawTile(x,y,map[y][x]);
+    for(const hole of holes.values()){
+      const phase = Math.max(0, Math.min(1,hole.timer/300));
+      ctx.fillStyle=`rgba(255, 211, 77, ${0.16*(1-phase)})`;
+      ctx.fillRect(hole.x*TILE,hole.y*TILE,TILE,TILE);
+    }
+    drawActor(player);
+    enemies.forEach(drawActor);
+    drawOverlay();
+  }
+
+  function update() {
+    tick++;
+    if (pressed.has("r")) resetStage(true);
+    if ((gameState === "ready" || gameState === "won" || gameState === "lost") && pressed.has("enter")) {
+      resetStage(true);
+      gameState = "playing";
+      flashText = "掘って、逃げて、集めよう。";
+    }
+    if (gameState === "playing") {
+      updatePlayer();
+      for (const enemy of enemies) updateEnemy(enemy);
+      updateHoles();
+      updateHud();
+    }
+    pressed.clear();
+  }
+
+  function loop() {
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  resetStage(true);
+  loop();
+})();
+</script>
+</body>
+</html>
