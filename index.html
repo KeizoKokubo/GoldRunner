@@ -121,7 +121,7 @@
     "..............................",
     "......................G.......",
     "..............H...............",
-    "......G.......H.......---.....",
+    "......G.......H...............",
     "#####.########H#########.#####",
     ".....H........H.........H.....",
     "..G..H....G...H...G.....H.....",
@@ -170,6 +170,7 @@
   const isExit = (x,y) => tileAt(x,y) === "E";
   const toTile = n => Math.floor(n / TILE);
   const centerX = t => t*TILE + TILE/2;
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
   function resetStage(fullReset=true) {
     map = stageTemplate.map(row => row.split(""));
@@ -234,6 +235,97 @@
   function underRope(a) {
     const {x,y} = actorTile(a);
     return isRope(x,y) || isRope(x,y-1);
+  }
+
+  function canOccupy(x, y) {
+    return inside(x, y) && !isSolid(x, y);
+  }
+
+  function hasFooting(x, y) {
+    return isSolid(x, y+1) || isLadder(x, y) || isLadder(x, y+1) || isRope(x, y);
+  }
+
+  function fallLanding(x, y) {
+    let ly = y;
+    while (inside(x, ly+1) && canOccupy(x, ly+1) && !hasFooting(x, ly)) ly++;
+    return { x, y: ly };
+  }
+
+  function pathNeighbors(node) {
+    const out = [];
+    const add = (x, y) => {
+      if (!canOccupy(x, y)) return;
+      const landed = fallLanding(x, y);
+      out.push(landed);
+    };
+
+    const climbable = isLadder(node.x, node.y) || isLadder(node.x, node.y+1);
+    const controlled = hasFooting(node.x, node.y);
+
+    if (!controlled) {
+      add(node.x, node.y + 1);
+      return out;
+    }
+
+    add(node.x - 1, node.y);
+    add(node.x + 1, node.y);
+
+    if (climbable) {
+      if (isLadder(node.x, node.y - 1)) add(node.x, node.y - 1);
+      if (isLadder(node.x, node.y + 1) || isLadder(node.x, node.y)) add(node.x, node.y + 1);
+    }
+
+    return out;
+  }
+
+  function findPath(start, goal) {
+    if (!canOccupy(start.x, start.y) || !canOccupy(goal.x, goal.y)) return null;
+
+    const key = n => `${n.x},${n.y}`;
+    const open = [{ ...start, g: 0, f: distance(start, goal) }];
+    const cameFrom = new Map();
+    const bestG = new Map([[key(start), 0]]);
+    const closed = new Set();
+
+    while (open.length) {
+      let bestIndex = 0;
+      for (let i=1; i<open.length; i++) {
+        if (open[i].f < open[bestIndex].f) bestIndex = i;
+      }
+      const current = open.splice(bestIndex, 1)[0];
+      const currentKey = key(current);
+      if (closed.has(currentKey)) continue;
+      if (current.x === goal.x && current.y === goal.y) {
+        const path = [{ x: current.x, y: current.y }];
+        let walkKey = currentKey;
+        while (cameFrom.has(walkKey)) {
+          const prev = cameFrom.get(walkKey);
+          path.unshift(prev);
+          walkKey = key(prev);
+        }
+        return path;
+      }
+
+      closed.add(currentKey);
+      for (const next of pathNeighbors(current)) {
+        const nextKey = key(next);
+        if (closed.has(nextKey)) continue;
+        const stepCost = distance(current, next);
+        const tentativeG = current.g + stepCost;
+        if (tentativeG >= (bestG.get(nextKey) ?? Infinity)) continue;
+
+        cameFrom.set(nextKey, { x: current.x, y: current.y });
+        bestG.set(nextKey, tentativeG);
+        open.push({
+          x: next.x,
+          y: next.y,
+          g: tentativeG,
+          f: tentativeG + distance(next, goal)
+        });
+      }
+    }
+
+    return null;
   }
 
   function moveX(a, amount) {
@@ -344,16 +436,19 @@
     const p = actorTile(player);
     const climb = onLadder(enemy);
     const rope = underRope(enemy);
-    const dx = p.x - e.x;
+    const path = findPath(e, p);
+    const next = path && path.length > 1 ? path[1] : p;
+    const targetCenterX = centerX(next.x);
+    const dx = targetCenterX - (enemy.x + enemy.w/2);
 
     let targetX = Math.sign(dx);
-    if (Math.abs(dx) < 1) targetX = enemy.dir;
+    if (Math.abs(dx) < 2) targetX = 0;
 
-    // A deliberately simple, readable enemy AI:
-    // climb when aligned and player is significantly above/below; otherwise pursue horizontally.
+    // A* chooses the next reachable tile toward the player, using Euclidean
+    // distance for both step cost and heuristic.
     let vertical = 0;
-    if (climb && Math.abs((player.x + player.w/2) - (enemy.x + enemy.w/2)) < 14 && Math.abs(p.y-e.y) > 1) {
-      vertical = Math.sign(p.y - e.y);
+    if (climb && Math.abs(dx) < 14 && next.y !== e.y) {
+      vertical = Math.sign(next.y - e.y);
     }
 
     enemy.vx = vertical ? 0 : targetX * 1.55;
